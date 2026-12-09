@@ -2,8 +2,10 @@ package com.zzy51.ae2recentsearch.client;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -37,7 +39,7 @@ public final class SearchHistoryStore {
     public static List<SearchEntry> getVisibleEntries() {
         var allEntries = getAllVisibleEntries();
         var visibleCount = Math.min(getMaxVisibleEntries(), allEntries.size());
-        return List.copyOf(allEntries.subList(0, visibleCount));
+        return visibleCount == allEntries.size() ? allEntries : allEntries.subList(0, visibleCount);
     }
 
     public static int getMaxVisibleEntries() {
@@ -46,11 +48,12 @@ public final class SearchHistoryStore {
 
     public static List<SearchEntry> getAllVisibleEntries() {
         ensureLoaded();
-        var history = currentHistory().entries();
-        var visibleEntries = currentHistory().favoritesEnabled()
-                ? favoriteEntriesFirst(history)
-                : history;
-        return List.copyOf(visibleEntries);
+        return currentHistory().visibleEntries();
+    }
+
+    public static boolean hasEntries() {
+        ensureLoaded();
+        return !currentHistory().entries().isEmpty();
     }
 
     public static boolean isEnabled() {
@@ -147,7 +150,12 @@ public final class SearchHistoryStore {
         }
 
         ensureLoaded();
-        var history = currentHistory().entries();
+        var playerHistory = currentHistory();
+        var history = playerHistory.entries();
+        if (!history.isEmpty() && history.get(0).value().equals(value)) {
+            return;
+        }
+
         var favorite = false;
         for (int i = 0; i < history.size(); i++) {
             var entry = history.get(i);
@@ -162,6 +170,7 @@ public final class SearchHistoryStore {
         }
 
         history.add(0, new SearchEntry(value, favorite));
+        playerHistory.invalidateVisibleEntries();
         save();
     }
 
@@ -171,7 +180,9 @@ public final class SearchHistoryStore {
         }
 
         ensureLoaded();
-        if (removeEntry(value)) {
+        var playerHistory = currentHistory();
+        if (removeEntry(playerHistory.entries(), value)) {
+            playerHistory.invalidateVisibleEntries();
             save();
         }
     }
@@ -182,7 +193,8 @@ public final class SearchHistoryStore {
         }
 
         ensureLoaded();
-        var history = currentHistory().entries();
+        var playerHistory = currentHistory();
+        var history = playerHistory.entries();
         for (int i = 0; i < history.size(); i++) {
             var entry = history.get(i);
             if (!entry.value().equals(value)) {
@@ -198,6 +210,7 @@ public final class SearchHistoryStore {
                 var updated = history.remove(i);
                 history.add(0, updated);
             }
+            playerHistory.invalidateVisibleEntries();
             save();
             return;
         }
@@ -209,7 +222,8 @@ public final class SearchHistoryStore {
         }
 
         ensureLoaded();
-        var history = currentHistory().entries();
+        var playerHistory = currentHistory();
+        var history = playerHistory.entries();
         for (int i = 0; i < history.size(); i++) {
             var entry = history.get(i);
             if (!entry.value().equals(value)) {
@@ -222,6 +236,7 @@ public final class SearchHistoryStore {
                 history.remove(i);
                 history.add(0, new SearchEntry(value, true));
             }
+            playerHistory.invalidateVisibleEntries();
             save();
             return;
         }
@@ -233,7 +248,8 @@ public final class SearchHistoryStore {
         }
 
         ensureLoaded();
-        var history = currentHistory().entries();
+        var playerHistory = currentHistory();
+        var history = playerHistory.entries();
         for (int i = 0; i < history.size(); i++) {
             var entry = history.get(i);
             if (!entry.value().equals(value)) {
@@ -246,11 +262,13 @@ public final class SearchHistoryStore {
                 history.remove(i);
                 history.add(0, new SearchEntry(value, true));
             }
+            playerHistory.invalidateVisibleEntries();
             save();
             return;
         }
 
         history.add(0, new SearchEntry(value, true));
+        playerHistory.invalidateVisibleEntries();
         save();
     }
 
@@ -260,7 +278,8 @@ public final class SearchHistoryStore {
         }
 
         ensureLoaded();
-        var history = currentHistory().entries();
+        var playerHistory = currentHistory();
+        var history = playerHistory.entries();
         var favoriteEntries = new ArrayList<SearchEntry>();
         SearchEntry movingEntry = null;
         for (var entry : history) {
@@ -303,6 +322,7 @@ public final class SearchHistoryStore {
 
         history.clear();
         history.addAll(reordered);
+        playerHistory.invalidateVisibleEntries();
         save();
     }
 
@@ -323,7 +343,12 @@ public final class SearchHistoryStore {
 
     public static void clear() {
         ensureLoaded();
-        currentHistory().entries().clear();
+        var playerHistory = currentHistory();
+        if (playerHistory.entries().isEmpty()) {
+            return;
+        }
+        playerHistory.entries().clear();
+        playerHistory.invalidateVisibleEntries();
         save();
     }
 
@@ -381,68 +406,55 @@ public final class SearchHistoryStore {
         }
 
         try {
-            var root = JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8)).getAsJsonObject();
-            var players = root.getAsJsonObject("players");
-            if (players == null) {
+            var parsedRoot = JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8));
+            if (!parsedRoot.isJsonObject()) {
                 return;
             }
 
-            for (var entry : players.entrySet()) {
-                if (!entry.getValue().isJsonArray()) {
-                    continue;
-                }
-
-                var history = new PlayerHistory();
-                var values = new LinkedHashMap<String, SearchEntry>();
-                for (JsonElement element : entry.getValue().getAsJsonArray()) {
-                    var parsed = parseEntry(element);
-                    if (parsed == null) {
+            var root = parsedRoot.getAsJsonObject();
+            var playersElement = root.get("players");
+            if (playersElement != null && playersElement.isJsonObject()) {
+                for (var entry : playersElement.getAsJsonObject().entrySet()) {
+                    if (!entry.getValue().isJsonArray()) {
                         continue;
                     }
 
-                    var existing = values.get(parsed.value());
-                    if (existing == null || (!existing.favorite() && parsed.favorite())) {
-                        values.put(parsed.value(), parsed);
-                    }
-                }
+                    var history = new PlayerHistory();
+                    var values = new LinkedHashMap<String, SearchEntry>();
+                    for (JsonElement element : entry.getValue().getAsJsonArray()) {
+                        var parsed = parseEntry(element);
+                        if (parsed == null) {
+                            continue;
+                        }
 
-                history.entries().addAll(values.values());
-                HISTORY_BY_PLAYER.put(entry.getKey(), history);
+                        var existing = values.get(parsed.value());
+                        if (existing == null || (!existing.favorite() && parsed.favorite())) {
+                            values.put(parsed.value(), parsed);
+                        }
+                    }
+
+                    history.entries().addAll(values.values());
+                    HISTORY_BY_PLAYER.put(entry.getKey(), history);
+                }
             }
 
-            var settings = root.getAsJsonObject("settings");
-            if (settings != null) {
-                for (var entry : settings.entrySet()) {
+            var settingsElement = root.get("settings");
+            if (settingsElement != null && settingsElement.isJsonObject()) {
+                for (var entry : settingsElement.getAsJsonObject().entrySet()) {
                     if (!entry.getValue().isJsonObject()) {
                         continue;
                     }
 
                     var state = entry.getValue().getAsJsonObject();
                     var history = HISTORY_BY_PLAYER.computeIfAbsent(entry.getKey(), key -> new PlayerHistory());
-                    if (state.has("enabled")) {
-                        history.setEnabled(state.get("enabled").getAsBoolean());
-                    }
-                    if (state.has("applyOnClick")) {
-                        history.setApplyOnClick(state.get("applyOnClick").getAsBoolean());
-                    }
-                    if (state.has("syncExternalSearch")) {
-                        history.setSyncExternalSearch(state.get("syncExternalSearch").getAsBoolean());
-                    }
-                    if (state.has("deleteButtonsEnabled")) {
-                        history.setDeleteButtonsEnabled(state.get("deleteButtonsEnabled").getAsBoolean());
-                    }
-                    if (state.has("favoritesEnabled")) {
-                        history.setFavoritesEnabled(state.get("favoritesEnabled").getAsBoolean());
-                    }
-                    if (state.has("keyboardNavigationEnabled")) {
-                        history.setKeyboardNavigationEnabled(state.get("keyboardNavigationEnabled").getAsBoolean());
-                    }
-                    if (state.has("mouseScrollEnabled")) {
-                        history.setMouseScrollEnabled(state.get("mouseScrollEnabled").getAsBoolean());
-                    }
-                    if (state.has("favoriteDragEnabled")) {
-                        history.setFavoriteDragEnabled(state.get("favoriteDragEnabled").getAsBoolean());
-                    }
+                    history.setEnabled(readBoolean(state, "enabled", history.enabled()));
+                    history.setApplyOnClick(readBoolean(state, "applyOnClick", history.applyOnClick()));
+                    history.setSyncExternalSearch(readBoolean(state, "syncExternalSearch", history.syncExternalSearch()));
+                    history.setDeleteButtonsEnabled(readBoolean(state, "deleteButtonsEnabled", history.deleteButtonsEnabled()));
+                    history.setFavoritesEnabled(readBoolean(state, "favoritesEnabled", history.favoritesEnabled()));
+                    history.setKeyboardNavigationEnabled(readBoolean(state, "keyboardNavigationEnabled", history.keyboardNavigationEnabled()));
+                    history.setMouseScrollEnabled(readBoolean(state, "mouseScrollEnabled", history.mouseScrollEnabled()));
+                    history.setFavoriteDragEnabled(readBoolean(state, "favoriteDragEnabled", history.favoriteDragEnabled()));
                 }
             }
         } catch (Exception ignored) {
@@ -467,14 +479,23 @@ public final class SearchHistoryStore {
         }
 
         var value = object.get("value").getAsString();
-        var favorite = object.has("favorite") && object.get("favorite").getAsBoolean();
+        var favorite = readBoolean(object, "favorite", false);
         return new SearchEntry(value, favorite);
+    }
+
+    private static boolean readBoolean(JsonObject object, String key, boolean defaultValue) {
+        var element = object.get(key);
+        if (element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isBoolean()) {
+            return element.getAsBoolean();
+        }
+        return defaultValue;
     }
 
     private static void save() {
         var path = filePath();
         try {
-            Files.createDirectories(path.getParent());
+            var parent = path.getParent();
+            Files.createDirectories(parent);
 
             var players = new JsonObject();
             var settings = new JsonObject();
@@ -503,14 +524,24 @@ public final class SearchHistoryStore {
             var root = new JsonObject();
             root.add("players", players);
             root.add("settings", settings);
-            Files.writeString(path, GSON.toJson(root), StandardCharsets.UTF_8);
+
+            var tempPath = Files.createTempFile(parent, path.getFileName().toString(), ".tmp");
+            try {
+                Files.writeString(tempPath, GSON.toJson(root), StandardCharsets.UTF_8);
+                try {
+                    Files.move(tempPath, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException ignored) {
+                    Files.move(tempPath, path, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tempPath);
+            }
         } catch (IOException ignored) {
             // Search history is optional local convenience data.
         }
     }
 
-    private static boolean removeEntry(String value) {
-        var history = currentHistory().entries();
+    private static boolean removeEntry(List<SearchEntry> history, String value) {
         for (int i = 0; i < history.size(); i++) {
             if (history.get(i).value().equals(value)) {
                 history.remove(i);
@@ -522,6 +553,7 @@ public final class SearchHistoryStore {
 
     private static final class PlayerHistory {
         private final List<SearchEntry> entries = new ArrayList<>();
+        private List<SearchEntry> cachedVisibleEntries;
         private boolean enabled = true;
         private boolean applyOnClick = true;
         private boolean syncExternalSearch = true;
@@ -533,6 +565,18 @@ public final class SearchHistoryStore {
 
         List<SearchEntry> entries() {
             return entries;
+        }
+
+        List<SearchEntry> visibleEntries() {
+            if (cachedVisibleEntries == null) {
+                var ordered = favoritesEnabled ? favoriteEntriesFirst(entries) : entries;
+                cachedVisibleEntries = List.copyOf(ordered);
+            }
+            return cachedVisibleEntries;
+        }
+
+        void invalidateVisibleEntries() {
+            cachedVisibleEntries = null;
         }
 
         boolean enabled() {
@@ -572,7 +616,10 @@ public final class SearchHistoryStore {
         }
 
         void setFavoritesEnabled(boolean favoritesEnabled) {
-            this.favoritesEnabled = favoritesEnabled;
+            if (this.favoritesEnabled != favoritesEnabled) {
+                this.favoritesEnabled = favoritesEnabled;
+                invalidateVisibleEntries();
+            }
         }
 
         boolean keyboardNavigationEnabled() {
