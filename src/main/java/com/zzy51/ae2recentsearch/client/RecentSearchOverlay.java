@@ -1,6 +1,5 @@
 package com.zzy51.ae2recentsearch.client;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -60,7 +59,7 @@ public final class RecentSearchOverlay {
                 && searchField != null
                 && searchField.visible
                 && searchField.isFocused()
-                && !SearchHistoryStore.getAllVisibleEntries().isEmpty();
+                && SearchHistoryStore.hasEntries();
     }
 
     public static void renderScreen(GuiGraphics graphics, Font font, AETextField searchField, int mouseX, int mouseY) {
@@ -428,17 +427,19 @@ public final class RecentSearchOverlay {
             return new GroupedEntries(List.of(), entries);
         }
 
-        var favorites = new ArrayList<SearchHistoryStore.SearchEntry>();
-        var recents = new ArrayList<SearchHistoryStore.SearchEntry>();
-        for (var entry : entries) {
-            if (entry.favorite()) {
-                favorites.add(entry);
-            } else {
-                recents.add(entry);
-            }
+        var favoriteCount = 0;
+        while (favoriteCount < entries.size() && entries.get(favoriteCount).favorite()) {
+            favoriteCount++;
         }
 
-        return new GroupedEntries(List.copyOf(favorites), List.copyOf(recents));
+        if (favoriteCount == 0) {
+            return new GroupedEntries(List.of(), entries);
+        }
+        if (favoriteCount == entries.size()) {
+            return new GroupedEntries(entries, List.of());
+        }
+
+        return new GroupedEntries(entries.subList(0, favoriteCount), entries.subList(favoriteCount, entries.size()));
     }
 
     private static List<SearchHistoryStore.SearchEntry> visibleEntries(
